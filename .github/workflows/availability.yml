@@ -1,0 +1,58 @@
+name: External availability
+on:
+  schedule:
+    - cron: '7,22,37,52 * * * *'
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/availability.yml']
+permissions: {}
+concurrency:
+  group: external-availability
+  cancel-in-progress: false
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Probe HTTPS without exposing target
+        env:
+          MONITOR_URL: ${{ secrets.MONITOR_URL }}
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import os, subprocess, time, sys
+          from urllib.parse import urlsplit
+          url = os.environ.get("MONITOR_URL", "")
+          original = urlsplit(url)
+          if original.scheme != "https" or not original.hostname or original.username or original.password:
+              print("RESULT=CONFIG_ERROR")
+              sys.exit(2)
+          labels = {6: "DNS_ERROR", 7: "CONNECT_ERROR", 28: "TIMEOUT", 35: "TLS_ERROR", 60: "TLS_ERROR", 47: "REDIRECT_ERROR"}
+          for attempt in range(1, 4):
+              try:
+                  p = subprocess.run(
+                      ["curl", "--silent", "--location", "--max-redirs", "4",
+                       "--proto", "=https", "--proto-redir", "=https", "--connect-timeout", "8",
+                       "--max-time", "20", "--output", "/dev/null", "--write-out",
+                       "%{http_code} %{time_total} %{url_effective}", "--", url],
+                      stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, timeout=25)
+                  if p.returncode:
+                      result = labels.get(p.returncode, "NETWORK_ERROR")
+                      code = "000"
+                  else:
+                      code, elapsed, effective = p.stdout.split(" ", 2)
+                      final = urlsplit(effective)
+                      result = "OK" if (200 <= int(code) < 300 and final.scheme == "https" and final.hostname == original.hostname) else "HTTP_OR_REDIRECT_ERROR"
+                      print(f"ATTEMPT={attempt} HTTP={code} SECONDS={float(elapsed):.3f}")
+                  if result == "OK":
+                      print("RESULT=OK")
+                      sys.exit(0)
+                  print(f"ATTEMPT={attempt} CATEGORY={result} HTTP={code}")
+              except (ValueError, OSError, subprocess.TimeoutExpired):
+                  print(f"ATTEMPT={attempt} CATEGORY=PROBE_EXECUTION_ERROR")
+              if attempt < 3:
+                  time.sleep(5)
+          print("RESULT=FAILED")
+          sys.exit(1)
+          PY
